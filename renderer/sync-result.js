@@ -5,6 +5,10 @@
 const $ = (id) => document.getElementById(id);
 
 // 应用主题到同步结果窗口（读取保存的 theme_pref）
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+}
+
 async function initTheme() {
   try {
     const settings = await window.api.call("get_settings");
@@ -13,7 +17,18 @@ async function initTheme() {
     if (pref === "auto") {
       theme = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
     }
-    document.documentElement.setAttribute("data-theme", theme);
+    applyTheme(theme);
+    // 系统主题变化时自动跟随（仅 auto 模式）
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: light)");
+      const onChange = () => {
+        if (pref === "auto") {
+          applyTheme(mq.matches ? "light" : "dark");
+        }
+      };
+      if (mq.addEventListener) mq.addEventListener("change", onChange);
+      else if (mq.addListener) mq.addListener(onChange);
+    }
   } catch (err) {
     // 读取失败保持默认（暗色）
     console.error("Init theme failed:", err);
@@ -78,7 +93,8 @@ function renderResult(data) {
 }
 
 // --- Buttons ---
-$("btnClose").addEventListener("click", () => window.close());
+// 注意：HTML 中不存在 btnClose 元素，绑定它会在脚本加载时抛出 TypeError，
+// 导致后面的按钮监听与 initTheme 全部不执行（v1.0.9 的两个 bug 共同根源）。
 $("btnOk").addEventListener("click", () => window.close());
 
 $("btnCopy").addEventListener("click", async () => {
