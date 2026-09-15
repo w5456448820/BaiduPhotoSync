@@ -41,6 +41,15 @@ const ALBUM_LIST_MAX_ATTEMPTS = 1 + ALBUM_LIST_RETRY_DELAYS_SECONDS.length;
 
 const ERRNO_RE = /errno['"]?\s*[:=]\s*(-?\d+)/i;
 
+// 字节数格式化（上传/下载进度显示用）：1234567 → "1.2 MB"
+function formatBytes(bytes) {
+  const n = Math.max(0, parseInt(bytes || 0, 10));
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 // ========== 全局节流状态（跨所有 YikeRemoteClient 实例共享） ==========
 
 let _globalNextAssociationAt = 0;
@@ -785,7 +794,12 @@ class YikeRemoteClient {
           `拒绝上传非有效照片/视频：${path.basename(filePath)}（${validationMessage}）`
         );
       }
-      const itemInfo = await this._api.upload_1file_directly(filePath);
+      const itemInfo = await this._api.upload_1file_directly(filePath, (sent, total, percent) => {
+        if (progress) {
+          const sizeNote = total > 0 ? `，${formatBytes(sent)}/${formatBytes(total)}` : "";
+          progress(percent, `正在上传 ${path.basename(filePath)}（${percent}%${sizeNote}）`);
+        }
+      });
       if (!itemInfo) {
         throw new RemoteClientError(`上传未返回媒体对象：${path.basename(filePath)}`);
       }
@@ -895,7 +909,14 @@ class YikeRemoteClient {
         if (progress) {
           progress(Math.floor((i / total) * 85), `正在上传 ${path.basename(p)}（${i + 1}/${total}）`);
         }
-        const { fsid, alreadyExist } = await this.uploadFilePayloadOnce(p, null);
+        const { fsid, alreadyExist } = await this.uploadFilePayloadOnce(p, (percent, message) => {
+          if (progress) {
+            // 文件计数进度（0-85%）叠加单文件字节进度：
+            // 整体 = (已完成文件数 + 当前文件字节占比) / 总数 × 85%
+            const fraction = Math.max(0, Math.min(100, percent)) / 100;
+            progress(Math.floor(((i + fraction) / total) * 85), message);
+          }
+        });
         fsids.push(fsid);
         if (alreadyExist) existingFiles.push(path.basename(p));
       }
@@ -919,9 +940,10 @@ class YikeRemoteClient {
 
   /**
    * 下载媒体到目标目录。
+   * @param {function|null} progress - 字节级进度回调 (percent, fileName)
    * @returns {Promise<string>} 下载后的文件路径
    */
-  async downloadMedia(albumId, fsid, targetDirectory) {
+  async downloadMedia(albumId, fsid, targetDirectory, progress = null) {
     let itemInfo;
     try {
       itemInfo = this._mediaObject(albumId, fsid);
@@ -934,7 +956,9 @@ class YikeRemoteClient {
     fs.mkdirSync(targetDirectory, { recursive: true });
     log.debug("media", `开始下载：album_id=${albumId}，fsid=${fsid}，目标目录=${targetDirectory}`);
     try {
-      await this._api.downloadFile(itemInfo, targetDirectory, fileName, true);
+      await this._api.downloadFile(itemInfo, targetDirectory, fileName, true, (received, totalBytes, percent) => {
+        if (progress) progress(percent, fileName, received, totalBytes);
+      });
     } catch (err) {
       throw new RemoteClientError(`下载失败：${fileName}`);
     }
@@ -943,9 +967,10 @@ class YikeRemoteClient {
 
   /**
    * 下载媒体到指定目录（供拖拽下载使用，文件名冲突时自动追加序号）。
+   * @param {function|null} progress - 字节级进度回调 (percent, fileName)
    * @returns {Promise<string>} 下载后的文件路径
    */
-  async downloadMediaTo(albumId, fsid, targetDirectory) {
+  async downloadMediaTo(albumId, fsid, targetDirectory, progress = null) {
     let itemInfo;
     try {
       itemInfo = this._mediaObject(albumId, fsid);
@@ -965,7 +990,9 @@ class YikeRemoteClient {
     }
     log.debug("media", `拖拽下载：album_id=${albumId}，fsid=${fsid}，目标=${targetDirectory}，文件名=${fileName}`);
     try {
-      await this._api.downloadFile(itemInfo, targetDirectory, fileName, true);
+      await this._api.downloadFile(itemInfo, targetDirectory, fileName, true, (received, totalBytes, percent) => {
+        if (progress) progress(percent, fileName, received, totalBytes);
+      });
     } catch (err) {
       throw new RemoteClientError(`下载失败：${fileName}`);
     }

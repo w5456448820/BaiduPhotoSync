@@ -58,8 +58,8 @@ class General {
     return this.req.postReqJson(`${BASE}/youai/file/v1/precreate`, params, postdata);
   }
 
-  /** 上传步骤2: superfile2 (实际上传文件二进制) */
-  async upload_step2_superfile2(preCreateInfo, fileFull) {
+  /** 上传步骤2: superfile2 (实际上传文件二进制，可上报字节级进度) */
+  async upload_step2_superfile2(preCreateInfo, fileFull, onProgress = null) {
     const params = {
       method: "upload",
       app_id: "16051585",
@@ -71,10 +71,11 @@ class General {
       partseq: "0",
     };
     const formData = buildMultipartFile(fileFull.fileName, fileFull.bin, fileFull.fileName);
-    const resp = await this.req.post(
+    const resp = await this.req.postMultipartWithProgress(
       "https://c3.pcs.baidu.com/rest/2.0/pcs/superfile2",
       params,
-      formData
+      formData,
+      onProgress
     );
     return parseBaiduJson(resp);
   }
@@ -96,12 +97,12 @@ class General {
     return this.req.postReqJson(`${BASE}/youai/file/v1/create`, params, data);
   }
 
-  /** 完整上传一个文件（三步走） */
-  async upload_1file(filePath) {
+  /** 完整上传一个文件（三步走，可上报字节级进度） */
+  async upload_1file(filePath, onProgress = null) {
     const fobj = this.get_file_fullContent(filePath);
     const preC = await this.upload_step1_preCreate(fobj);
     if (preC && preC.uploadid) {
-      const reqJson1 = await this.upload_step2_superfile2(preC, fobj);
+      const reqJson1 = await this.upload_step2_superfile2(preC, fobj, onProgress);
       const reqJson2 = await this.upload_step3_create(preC, fobj);
       return { preC, reqJson1, reqJson2 };
     }
@@ -254,9 +255,9 @@ class API {
     throw new Error("return error in getAlbum_ByID");
   }
 
-  /** 上传单个文件（不加入相册） */
-  async upload_1file_directly(filePath) {
-    const { preC, reqJson1, reqJson2 } = await this.g.upload_1file(filePath);
+  /** 上传单个文件（不加入相册，可上报字节级进度） */
+  async upload_1file_directly(filePath, onProgress = null) {
+    const { preC, reqJson1, reqJson2 } = await this.g.upload_1file(filePath, onProgress);
     const return_type = preC ? preC.return_type : undefined;
 
     if (return_type === undefined) {
@@ -361,8 +362,8 @@ class API {
     return res.dlink;
   }
 
-  /** 下载文件二进制内容 */
-  async downloadContent(info) {
+  /** 下载文件二进制内容（流式读取，可上报字节级进度） */
+  async downloadContent(info, onProgress = null) {
     let dlink = info.dlink;
     if (!dlink) {
       dlink = await this.getDownloadLink(info.fsid || info.fs_id);
@@ -372,15 +373,37 @@ class API {
     const url = new URL(dlink);
     url.searchParams.set("bdstoken", token);
     const resp = await this.req.get(url.toString(), {});
-    const buffer = Buffer.from(await resp.arrayBuffer());
-    return buffer;
+    // 优先使用响应头 Content-Length，缺失时回退到媒体对象 size
+    const totalBytes = parseInt(resp.headers.get("content-length") || "0", 10) || parseInt(info.size || "0", 10);
+    if (!resp.ok) throw new Error(`download failed with HTTP ${resp.status}`);
+    if (!resp.body) {
+      // 环境不支持流式读取：退回一次性读取
+      return Buffer.from(await resp.arrayBuffer());
+    }
+    const chunks = [];
+    let received = 0;
+    let lastReported = 0;
+    const reader = resp.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(Buffer.from(value));
+      received += value.length;
+      // 每 256KB 或首次收包时上报一次，避免高频回调拖慢 UI
+      if (onProgress && (received - lastReported >= 262144 || lastReported === 0)) {
+        lastReported = received;
+        const percent = totalBytes > 0 ? Math.min(99, Math.floor((received / totalBytes) * 100)) : 0;
+        onProgress(received, totalBytes, percent);
+      }
+    }
+    return Buffer.concat(chunks);
   }
 
   /** 下载文件到指定目录 */
-  async downloadFile(info, dirPath, fileName, checkMd5 = true) {
+  async downloadFile(info, dirPath, fileName, checkMd5 = true, onProgress = null) {
     if (!fileName) fileName = get_file_name(info);
     const filePath = path.join(dirPath, fileName);
-    const content = await this.downloadContent(info);
+    const content = await this.downloadContent(info, onProgress);
     fs.writeFileSync(filePath, content);
     // Reset timestamps
     const atime = info.mtime || Date.now() / 1000;

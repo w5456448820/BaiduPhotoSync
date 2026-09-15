@@ -230,6 +230,123 @@ class Requests {
     }
     return json;
   }
+
+  /**
+   * POST multipart form data with byte-level upload progress.
+   * fetch 不支持上传进度，改用 Node http/https 分块写入实现；
+   * 保留超时估算（_postTimeout）与传输层重试（TRANSPORT_RETRY_DELAYS）。
+   * @param {function|null} onProgress - (sentBytes, totalBytes, percent)
+   */
+  async postMultipartWithProgress(url, params = {}, formData = null, onProgress = null) {
+    if (!formData) {
+      return this.post(url, params, null);
+    }
+    const token = await this.get_bdstoken_Cache();
+    const fullParams = { ...params, bdstoken: token };
+    const firstURL = this._buildURL(url, fullParams);
+    const timeoutMs = this._postTimeout(formData.buffer.length);
+
+    let attempt = 0;
+    let currentURL = firstURL;
+    let redirects = 0;
+    while (true) {
+      attempt++;
+      try {
+        const lib = currentURL.startsWith("https") ? https : http;
+        const resp = await this._postStreamOnce(currentURL, formData, timeoutMs, onProgress, lib);
+        // 跟随重定向（上传接口 30x 通常要求保持 POST 重新提交）
+        if ([301, 302, 303, 307, 308].includes(resp.status) && resp.location) {
+          if (redirects >= 5) throw new Error("too many redirects during upload");
+          redirects++;
+          currentURL = new URL(resp.location, currentURL).toString();
+          continue;
+        }
+        return resp;
+      } catch (err) {
+        if (
+          attempt > TRANSPORT_RETRY_DELAYS.length ||
+          err.name === "AbortError" && attempt > 1
+        ) {
+          throw err;
+        }
+        const delay = TRANSPORT_RETRY_DELAYS[attempt - 1];
+        log.warn("requests",
+          `传输层错误（${err.name}），${delay}秒后重试（第 ${attempt}/${TRANSPORT_RETRY_DELAYS.length} 次）`
+        );
+        await new Promise((r) => setTimeout(r, delay * 1000));
+        currentURL = firstURL; // 重试回到原始地址
+      }
+    }
+  }
+
+  /** 单次流式 POST（内部使用）：分块写入请求体并上报进度 */
+  _postStreamOnce(url, formData, timeoutMs, onProgress, lib) {
+    return new Promise((resolve, reject) => {
+      const u = new URL(url);
+      const req = lib.request({
+        hostname: u.hostname,
+        port: u.port || (u.protocol === "https:" ? 443 : 80),
+        path: u.pathname + u.search,
+        method: "POST",
+        headers: {
+          ...FIXED_HEADERS,
+          "Content-Type": formData.contentType,
+          "Content-Length": formData.buffer.length,
+          Cookie: this._cookieHeader(),
+        },
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          clearTimeout(timer);
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            location: res.headers.location || null,
+            text: async () => Buffer.concat(chunks).toString("utf-8"),
+          });
+        });
+        res.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+
+      const timer = setTimeout(() => {
+        const err = new Error(`timeout of ${timeoutMs}ms exceeded`);
+        err.name = "TimeoutError";
+        req.destroy(err);
+        reject(err);
+      }, timeoutMs);
+
+      req.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+
+      // 分块写入（256KB/块），写满缓冲时等待 drain 形成背压
+      const CHUNK = 256 * 1024;
+      const total = formData.buffer.length;
+      let offset = 0;
+      const writeNext = () => {
+        while (offset < total) {
+          const end = Math.min(offset + CHUNK, total);
+          const ok = req.write(formData.buffer.subarray(offset, end));
+          offset = end;
+          if (onProgress) {
+            const percent = total > 0 ? Math.min(100, Math.floor((offset / total) * 100)) : 100;
+            onProgress(offset, total, percent);
+          }
+          if (!ok) {
+            req.once("drain", writeNext);
+            return;
+          }
+        }
+        req.end();
+      };
+      writeNext();
+    });
+  }
 }
 
 /** Build multipart/form-data body from fields and file */
