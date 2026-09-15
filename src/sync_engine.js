@@ -47,6 +47,15 @@ function sleep(seconds) {
   return new Promise((resolve) => setTimeout(resolve, seconds * 1000));
 }
 
+// 字节数格式化（下载进度显示用）：1234567 → "1.2 MB"
+function _formatBytes(bytes) {
+  const n = Math.max(0, parseInt(bytes || 0, 10));
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function isRateLimitError(text) {
   if (!text) return false;
   if (text.includes("操作过于频繁") || text.includes("请求过于频繁") || text.includes("过于频繁")) return true;
@@ -988,7 +997,14 @@ class SyncEngine {
           const albumId = action.remote_album_id || remoteIds[action.album_name];
           if (!albumId || !action.remote_fsid) throw new Error("同步计划缺少下载来源。");
           if (!(await runWithRateLimitRetry(async () => {
-            await this.client.downloadMedia(albumId, action.remote_fsid, path.join(root, action.album_name));
+            await this.client.downloadMedia(albumId, action.remote_fsid, path.join(root, action.album_name), (percent, fileName, received, totalBytes) => {
+              const sizeNote = totalBytes > 0 ? `，${_formatBytes(received)}/${_formatBytes(totalBytes)}` : "";
+              setStatus(action, `正在下载（${percent}%）`);
+              if (progress) {
+                const fraction = Math.max(0, Math.min(100, percent)) / 100;
+                progress(Math.floor(((completed + fraction) / total) * 100), `正在下载 ${fileName}（${percent}%${sizeNote}）`);
+              }
+            });
           }, action))) {
             return action;
           }
@@ -1131,7 +1147,14 @@ class SyncEngine {
             try {
               setStatus(action, "正在下载");
               const workerClient = await this.client.createIsolatedAlbumClient(albumId);
-              await workerClient.downloadMedia(albumId, action.remote_fsid, path.join(root, action.album_name));
+              await workerClient.downloadMedia(albumId, action.remote_fsid, path.join(root, action.album_name), (percent, fileName, received, totalBytes) => {
+                const sizeNote = totalBytes > 0 ? `，${_formatBytes(received)}/${_formatBytes(totalBytes)}` : "";
+                setStatus(action, `正在下载（${percent}%）`);
+                if (progress) {
+                  const fraction = Math.max(0, Math.min(100, percent)) / 100;
+                  progress(Math.floor(((completed + fraction) / total) * 100), `正在下载 ${fileName}（${percent}%${sizeNote}）`);
+                }
+              });
               setStatus(action, "已完成");
               report(action);
               break;

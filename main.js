@@ -31,6 +31,15 @@ const log = require("./src/logger");
 const MIB = 1024 * 1024;
 const DOWNLOAD_CACHE_DEFAULT_MIB = 1024;
 
+// 字节数格式化（下载进度显示用）：1234567 → "1.2 MB"
+function formatBytes(bytes) {
+  const n = Math.max(0, parseInt(bytes || 0, 10));
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 // ========== 应用状态 ==========
 
 let mainWindow = null;
@@ -1235,7 +1244,13 @@ async function handleMethod(method, params, sender) {
     const resultPath = await client.downloadMedia(
       params.album_id || "",
       params.fsid || "",
-      params.target_directory || ""
+      params.target_directory || "",
+      (percent, fileName, received, totalBytes) => {
+        if (sender && !sender.isDestroyed()) {
+          const sizeNote = totalBytes > 0 ? `，${formatBytes(received)}/${formatBytes(totalBytes)}` : "";
+          sender.send("bridge:progress", percent, `正在下载 ${fileName}（${percent}%${sizeNote}）`);
+        }
+      }
     );
     return { path: resultPath };
   }
